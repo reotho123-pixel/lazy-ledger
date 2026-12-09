@@ -694,7 +694,7 @@
 
 /* ================= 常量 ================= */
 var KEY = 'lazy-ledger-v1';
-var VER = 'v4.0.5';
+var VER = 'v4.0.6';
 
 var DEFAULT_CATS = [
   { id:'canyin',  name:'餐饮', emoji:'🍜', color:'#FF7B7B', type:'expense', kw:['饭','餐','吃','喝','午饭','早饭','晚饭','夜宵','外卖','美团','饿了么','食堂','咖啡','奶茶','星巴克','肯德基','麦当劳','汉堡','火锅','烧烤','小吃','米线','麻辣烫','拉面','面馆','牛肉面','盖饭','沙县','黄焖鸡','甜品','蛋糕','豆浆','粥','点心','快餐','简餐','酒馆','水果','买菜'] },
@@ -986,6 +986,12 @@ function openSheetMorph(srcEl){
 var S = {
   records:{}, known:{}, pending:{}, delQ:[],
   errs:{},
+  /* 云端最新 commit sha。轻量轮询靠它判断「对面有没有动」，不靠猜 */
+  cloudHead:'',
+  /* 上次拉到的整棵树 ETag。用条件请求做轮询：没变就 304，不扣 GitHub 配额 */
+  treeEtag:'',
+  /* 是否已经问过仓库的真实默认分支。没问过就每轮都得问，否则 master 仓库会 404 */
+  branchOk:false,
   cfg:{ owner:'', repo:'lazy-ledger-data', token:'', auto:true, branch:'main' },
   lastSync:0,
   budget:0,
@@ -1002,6 +1008,9 @@ function migrate(raw){
     pending:(o.pending && typeof o.pending==='object') ? o.pending : {},
     delQ:Array.isArray(o.delQ) ? o.delQ : [],
     errs:(o.errs && typeof o.errs==='object') ? o.errs : {},
+    cloudHead:String(o.cloudHead||''),
+    treeEtag:String(o.treeEtag||''),
+    branchOk:!!o.branchOk,
     cfg:{
       owner:String((o.cfg&&o.cfg.owner)||''),
       repo:String((o.cfg&&o.cfg.repo)||'lazy-ledger-data'),
@@ -1367,6 +1376,14 @@ function ghApi(path, opt){
       return res.text().then(function(txt){
         var body=null;
         try{ body = txt?JSON.parse(txt):null; }catch(e){}
+        /* opt.allow304：条件请求专用。304 表示「云端没变」，不是错误 ——
+           上层据此整轮跳过拉取。GitHub 对 304 不收限流额度，
+           所以空闲轮询几乎不花配额。 */
+        if(opt.allow304){
+          var et = (res.headers && res.headers.get) ? res.headers.get('etag') : null;
+          if(res.status===304) return { notModified:true, etag:et };
+          if(res.ok) return { notModified:false, etag:et, body:body };
+        }
         if(!res.ok){
           var msg = (body&&body.message)?body.message:('HTTP '+res.status);
           var err = new Error(msg); err.status=res.status;
@@ -1447,10 +1464,11 @@ function pushOne(id){
 function pushPending(){
   var ids = Object.keys(S.pending);
   var firstErr = null;
+  var sent = 0;
   var chain = Promise.resolve();
   ids.forEach(function(id){
     chain = chain.then(function(){
-      return pushOne(id).catch(function(e){ if(!firstErr) firstErr = e; });
+      return pushOne(id).then(function(){ sent++; }).catch(function(e){ if(!firstErr) firstErr = e; });
     });
   });
   chain = chain.then(function(){
@@ -1462,12 +1480,14 @@ function pushPending(){
         }).then(function(){
           delete S.known[d.path];
           S.delQ = S.delQ.filter(function(x){ return x.path!==d.path; });
+          sent++;
           persist();
         }).catch(function(e){
           if(e.status===404 || e.status===409){
             /* 404 = 云端已没有；409 = sha 过期（云端内容变了）。都不该卡住删除队列。 */
             delete S.known[d.path];
             S.delQ = S.delQ.filter(function(x){ return x.path!==d.path; });
+            sent++;
             persist();
             return;
           }
@@ -1480,29 +1500,89 @@ function pushPending(){
   });
   return chain.then(function(){
     if(firstErr) throw firstErr;
+    /* 有东西真传上去了 → 告诉调用方这轮数据变了（需要重绘/别的设备要拉） */
+    return sent;
   });
 }
-function pull(){
-  return ghApi('/repos/'+S.cfg.owner+'/'+S.cfg.repo).then(function(repo){
-    var br = (repo&&repo.default_branch)||'main';
-    if(br!==S.cfg.branch){ S.cfg.branch=br; persist(); }
-    return ghApi('/repos/'+S.cfg.owner+'/'+S.cfg.repo+'/git/trees/'+encodeURIComponent(br)+'?recursive=1');
-  }).then(function(tree){
-    if(tree && tree.truncated){
+/* 拉取。老代码有三个缺口，全在这一个函数里：
+   ① 只拉「本地没记过这个路径」的文件 —— 于是另一台设备改过的记录永远拉不下来，
+      一直显示旧值（真实表现就是「改了那边不动」）。
+      现在按 tree 里的 blob sha 比对：sha 变了就重拉。
+   ② 完全不处理云端删除 —— 手机 A 删的账，在手机 B 上永远还在。
+      现在「S.known 里有、云端树里没有」= 对面删了，本地跟着删（pending 的除外）。
+   ③ 每轮都重新 GET 一遍全仓库 + 所有未知文件，配额烧得快、也就没法频繁轮询。
+      现在整棵树用 ETag 做条件请求：没变直接 304，304 不扣配额，
+      于是可以把轮询间隔压到十几秒做到「准实时」，而空闲时不花额度。 */
+function pull(opts){
+  opts = opts||{};
+  var base = '/repos/'+S.cfg.owner+'/'+S.cfg.repo;
+  /* S.cfg.branch 默认是 'main'（migrate 里给的），所以不能靠「有值就跳过」判断。
+     首次拉取必须先问一次真实默认分支 —— 仓库若叫 master，拿 main 去查树会 404。
+     问到之后记进 S.branchOk，之后每轮就不再打这个请求。 */
+  var step = (S.branchOk && S.cfg.branch)
+    ? Promise.resolve(S.cfg.branch)
+    : ghApi(base).then(function(repo){
+        var br = (repo&&repo.default_branch)||'main';
+        S.cfg.branch = br;
+        S.branchOk = true;
+        persist();
+        return br;
+      });
+  return step.then(function(br){
+    var tOpt = { allow304:true };
+    if(S.treeEtag) tOpt.headers = { 'If-None-Match':S.treeEtag };
+    return ghApi(base+'/git/trees/'+encodeURIComponent(br)+'?recursive=1', tOpt).then(function(r){
+      if(r && r.notModified) return { notModified:true };
+      if(r && r.etag){ S.treeEtag = r.etag; persist(); }
+      return { tree:(r && r.body) };
+    });
+  }).then(function(res){
+    /* 云端一个字节都没变：整轮结束，连一次文件请求都不发 */
+    if(!res || res.notModified || !res.tree) return 0;
+    var tree = res.tree;
+    if(tree.truncated){
       /* 记录超过约 10 万条时 GitHub 会截断。提醒一句，别让它静默丢数据。 */
       console.warn('lazy-ledger: tree truncated, some records may be missing from this pull');
     }
     var files = ((tree&&tree.tree)||[]).filter(function(t){
       return t.type==='blob' && /^data\/rec-.*\.json$/.test(t.path);
     });
-    /* 还没拉过的（含以前拉失败被静默吞掉的）都算 fresh。
-       老代码把失败 catch 成空，等于这条记录永远不再重试。 */
-    var fresh = files.filter(function(f){ return !S.known[f.path]; }).slice(0,300);
-    return fresh.reduce(function(c,f){
+    var cloudPaths = {};
+    /* 只拉「云端 sha 和本地记的不一样」的：新增的没记过，改过的 sha 变了，
+       没动过的 sha 一致直接跳过 —— 这一步把每轮请求数从「全部记录」压到「只动过的」。 */
+    var need = [];
+    files.forEach(function(f){
+      cloudPaths[f.path] = true;
+      var k = S.known[f.path];
+      if(k && k.sha && k.sha===f.sha) return;
+      need.push(f);
+    });
+    /* 云端没了、本地还留着 = 对面删掉的记录，本地跟着删。
+       ⚠️ 两个护栏，缺一不可：
+       ① tree 被截断时 cloudPaths 不完整，照删会误伤 → 直接跳过这一轮删除检测。
+       ② 云端一条记录都没有时也跳过。否则仓库名填错指向一个空仓库，
+          一同步就把本机全部账目清空 —— 这个代价太大，宁可留着让用户自己删。 */
+    var changed = false;
+    var pulled = 0;
+    if(!tree.truncated && files.length){
+      var locals = Object.keys(S.known).filter(function(p){ return /^data\/rec-.*\.json$/.test(p); });
+      locals.forEach(function(p){
+        if(cloudPaths[p]) return;
+        var id = p.replace(/^data\//,'').replace(/\.json$/,'');
+        delete S.known[p];
+        /* 本地还没传上去的（pending）不删 —— 那是本机新记、云端本来就没有。 */
+        if(S.pending[id]) return;
+        if(S.records[id]){ delete S.records[id]; changed = true; }
+        if(S.errs) delete S.errs[id];
+      });
+    }
+    if(changed){ persist(); renderAll(); }
+    var todo = need.slice(0,300);
+    return todo.reduce(function(c,f){
       return c.then(function(){
         var m = f.path.match(/^data\/(rec-.*)\.json$/);
         var idFromPath = m?m[1]:null;
-        return ghApi('/repos/'+S.cfg.owner+'/'+S.cfg.repo+'/contents/'+f.path).then(function(j){
+        return ghApi(base+'/contents/'+f.path).then(function(j){
           var txt=null;
           if(j && typeof j.content==='string' && j.content){
             try{ txt = decodeURIComponent(escape(atob(j.content.replace(/\s/g,'')))); }
@@ -1513,6 +1593,7 @@ function pull(){
             if(!S.pending[rec0.id]) S.records[rec0.id]=rec0;
             S.known[f.path]={sha:j.sha||f.sha};
             if(rec0.fixed) S.pending[rec0.id]=true;
+            pulled++;
             persist();
             return;
           } else if(typeof j==='string'){ txt=j; }
@@ -1523,6 +1604,7 @@ function pull(){
           if(!S.pending[rec.id]) S.records[rec.id]=rec;
           S.known[f.path]={sha:(j&&j.sha)||f.sha};
           if(rec.fixed || p.repaired) S.pending[rec.id]=true;
+          pulled++;
           persist();
         }).catch(function(e){
           /* 单条拉取失败要记下来告诉用户，但也不能中断其余记录的拉取。 */
@@ -1530,7 +1612,7 @@ function pull(){
           persist();
         });
       });
-    }, Promise.resolve());
+    }, Promise.resolve()).then(function(){ return pulled + (changed?1:0); });
   });
 }
 function sync(manual){
@@ -1543,15 +1625,18 @@ function sync(manual){
   syncing = true;
   if(manual) toast('同步中…');
   var pushErr=null, pullFail=null;
+  /* 这一轮有没有真的改到数据。静默轮询靠它决定要不要重绘界面。 */
+  var pullChanged=false, pushChanged=false;
   S.pullErr = null;
   /* 推送和拉取必须互相独立：老代码是一条链，推送 throw 后 pull() 根本不会执行，
      结果只要有一条记录传不上去，就再也拉不到云端的新记录（另一个方向也一起坏掉）。
      现在各自 catch，任何一边失败都不影响另一边。 */
   var pre = isCfgOk()
-    ? pushPending().catch(function(e){ pushErr = e; })
+    ? pushPending().then(function(n){ if(n) pushChanged=true; }).catch(function(e){ pushErr = e; })
     : Promise.resolve();
   return pre
     .then(function(){ return pull(); })
+    .then(function(ch){ if(ch) pullChanged = true; })
     .catch(function(e){ pullFail = e; })
     .then(function(){
       /* 只有两边都干净才算「已同步」；否则保留错误，状态栏照实显示。 */
@@ -1563,7 +1648,9 @@ function sync(manual){
     })
     .then(function(){
       syncing=false;
-      renderAll();
+      /* 静默轮询（manual=false）且这轮什么都没变时不必重绘：
+         每十几秒重排一次列表会打断滚动和滑动手势。 */
+      if(manual || pullChanged || pushChanged) renderAll();
       if(manual){
         var hard = pullFail || pushErr;
         if(hard) toast('同步失败：'+syncErrText(hard));
@@ -3286,7 +3373,7 @@ function openSync(){
     + '<div class="fld" style="margin-top:16px;"><span class="lb">自动同步</span>'
     +   '<div style="display:flex;align-items:center;gap:12px;">'
     +     '<button class="btn" id="cfgAuto" style="flex:none;padding:11px 18px;font-size:14px;">'+(S.cfg.auto?'已开启':'已关闭')+'</button>'
-    +     '<span class="hint" style="margin:0;">打开页面和每 3 分钟自动拉取/推送</span>'
+    +     '<span class="hint" style="margin:0;">打开页面和每 15 秒自动拉取/推送</span>'
     +   '</div></div>'
     + '<div class="card" style="padding:16px;font-size:13px;font-weight:600;color:var(--ink2);line-height:1.8;">'
     +   '状态：'+esc(isCfgOk() ? (S.lastSync?('已同步 '+new Date(S.lastSync).toLocaleString('zh-CN')):'已配置') : '未配置')+'<br>'
@@ -3307,8 +3394,10 @@ function openSync(){
     var t = String($('cfgToken').value||'').trim();
     if(!o || !r){ toast('用户名和仓库名都要填'); return; }
     S.cfg.owner=o; S.cfg.repo=r; S.cfg.token=t;
-    /* 换了仓库/账号，本地缓存的 sha 全部失效，否则第一次上传会拿旧 sha 撞 409。 */
-    S.known = {}; S.errs = {}; S.lastSync = 0;
+    /* 换了仓库/账号，本地缓存的 sha 全部失效，否则第一次上传会拿旧 sha 撞 409。
+       treeEtag 也必须清 —— 那是「上一个仓库的树」，带着它去问新仓库必然 304，
+       结果新仓库里的记录一条都拉不下来。 */
+    S.known = {}; S.errs = {}; S.lastSync = 0; S.treeEtag = ''; S.branchOk = false;
     persist();
     if(!t){ toast('已保存（没填 token，只能读公开仓库）'); closeSheet(); renderAll(); return; }
     toast('正在测试读写…');
@@ -3316,6 +3405,7 @@ function openSync(){
        只做 GET 的话，只有读权限的 token 也会显示「连接成功」。 */
     ghApi('/repos/'+o+'/'+r).then(function(info){
       S.cfg.branch = (info&&info.default_branch)||'main';
+      S.branchOk = true;   /* 刚问到的真实分支，pull() 不必再问一次 */
       persist();
       return testWrite();
     }).then(function(canWrite){
@@ -3537,10 +3627,14 @@ function bind(){
   window.addEventListener('online', function(){ sync(false); });
   document.addEventListener('visibilitychange', function(){
     if(!document.hidden){
+      /* 从后台切回来立刻拉一次：iOS 在后台会冻结定时器，
+         光靠 setInterval 的话「关屏十分钟再打开」要等下一个周期才更新。 */
       if(S.cfg.auto) sync(false);
       autoCheckUpdate();
     }
   });
+  /* 滚回顶部时顺手同步一次：用户向上翻说明可能在找最新那几笔 */
+  window.addEventListener('focus', function(){ if(S.cfg.auto) sync(false); });
 }
 
 /* ================= 启动 ================= */
@@ -3581,9 +3675,15 @@ if(window.visualViewport && window.visualViewport.addEventListener){
 load();
 bind();
 showPage('home');
+/* 轮询间隔。3 分钟太长了 —— 另一台设备记的账要等很久才出现，
+   用户感觉就是「不同步」。现在 15 秒问一次，但用的是 ETag 条件请求：
+   云端没变就 304，不扣 GitHub 配额，所以频繁问也不心疼。
+   ⚠️ 别改成无脑全量拉取 —— 那会几分钟就把 5000 次/小时的额度烧光。 */
+var SYNC_EVERY = 15000;
 setInterval(function(){
   if(S.cfg.auto && isCfgOk() && navigator.onLine && !document.hidden) sync(false);
-}, 180000);
+}, SYNC_EVERY);
+/* 回到前台、重新联网、网络从弱变好时立刻同步一次，不等下一个轮询周期 */
 setTimeout(function(){ if(S.cfg.auto && isCfgOk()) sync(false); }, 900);
 
 if('serviceWorker' in navigator && (location.protocol==='https:' || location.hostname==='localhost' || location.hostname==='127.0.0.1')){

@@ -82,7 +82,10 @@ iOS 27 实际可用的动作序列，按顺序搭：
 7. **Base64 编码** → 上一步文本
 8. **替换文本**：正则 `[^A-Za-z0-9+/=]` → 空（去掉 Base64 里的换行，否则 GitHub 报 422）
 9. **获取 URL 内容**（方法 PUT）：
-   - URL `https://api.github.com/repos/<用户名>/lazy-ledger/contents/data/rec-<时间>.json`
+   - URL `https://api.github.com/repos/<用户名>/<数据仓库>/contents/data/rec-<时间>.json`
+     - ⚠️ `<数据仓库>` 必须填 App 里「GitHub 同步 → 仓库名」的那个**私有**仓库（默认 `lazy-ledger-data`）。
+       **不能填 `lazy-ledger`** —— 那是公开的网页仓库，写进去账目等于公开。
+       （2026-10-11 就因为这里写成 `lazy-ledger`，仓库里出现过 5 条 `privacy: remove record` 的清理提交。）
    - Headers：`Authorization: Bearer <Token>`、`Accept: application/vnd.github+json`
    - 请求体：`{"message":"ledger","content":"<第8步结果>"}`
 
@@ -138,6 +141,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\_deploy_curl.ps1
 > 两个脚本都必须保持**纯 ASCII**：PS 5.1 把无 BOM 的 .ps1 按 ANSI 解析，脚本里写中文会语法报错。
 
 ## 版本记录
+
+### v4.0.6 —— 修「不同步」（2026-12-09）
+
+现象：一台设备记的账，另一台设备（或同一个 App 的另一个窗口）很久都看不到；
+在别的设备上**改过或删过**的记录，本机永远停在旧状态。
+
+根因是 `pull()` 的三个缺口，再加一个太长的轮询间隔：
+
+- **改过的记录永远拉不下来**：老代码只处理 `!S.known[f.path]`，即「本地没见过这个文件」。
+  可记录一旦拉过一次就进了 `S.known`，之后云端再改，sha 变了也不影响这个判断 ——
+  于是**修改永远同步不出去**。现在按 tree 里的 blob sha 比对，sha 变了就重拉。
+- **云端删除完全不处理**：手机 A 删的账，在手机 B 上永远还在。
+  现在「`S.known` 里有、云端树里没有」判定为对面删了，本地跟着删
+  （`pending` 的和 tree 被截断时跳过，另加「云端为空不动本机」护栏）。
+- **轮询间隔 3 分钟**：`setInterval` 从 `180000` 改成 `15000`。
+  能做到这么频繁是因为整棵树改成 **ETag 条件请求**：云端没变回 304，
+  304 不扣 GitHub 配额，空闲时几乎不花额度；有变化才逐条拉（只拉 sha 变了的）。
+- **静默轮询不再整页重绘**：没变化的一轮不调 `renderAll()`，否则每 15 秒打断一次滚动。
+- **切仓库时清 `treeEtag` / `branchOk`**：带着旧仓库的 ETag 去问新仓库必然 304，新仓库的记录一条都拉不下来。
+- **`branchOk`**：`migrate` 默认 `branch='main'`，所以不能再靠「branch 有值」判断是否问过真实默认分支 ——
+  仓库默认分支叫 `master` 时用 `main` 查树会 404。现在首次拉取必问一次并记住。
+
+验证：用内存版 GitHub API（支持 ETag/304、409 sha 冲突、DELETE）跑 17 项断言全过；
+同一套测试跑 v4.0.5 **有 8 项失败**，覆盖了上面每一个根因。SW 缓存 v49 → v50。
 
 ### v4.0.5 —— 修「能配置但新记录传不上去」（2026-11-13）
 
